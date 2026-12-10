@@ -14,7 +14,6 @@ import (
 
 	"github.com/emaniperez7/komari-agent/dnsresolver"
 	"github.com/emaniperez7/komari-agent/monitoring/netstatic"
-	monitoring "github.com/emaniperez7/komari-agent/monitoring/unit"
 	"github.com/emaniperez7/komari-agent/server"
 	"github.com/emaniperez7/komari-agent/update"
 	"github.com/spf13/cobra"
@@ -55,23 +54,6 @@ var RootCmd = &cobra.Command{
 			shutdown.shutdown(0)
 		}()
 
-		if flags.MonthRotate != 0 {
-			err := netstatic.StartOrContinue()
-			if err != nil {
-				log.Println("Failed to start netstatic monitoring:", err)
-			}
-			nics, err := monitoring.InterfaceList()
-			if err != nil {
-				log.Println("Failed to get interface list for netstatic:", err)
-			}
-			err = netstatic.SetNewConfig(netstatic.NetStaticConfig{
-				Nics: nics,
-			})
-			if err != nil {
-				log.Println("Failed to set netstatic config:", err)
-			}
-		}
-
 		log.Println("Komari Agent", update.CurrentVersion)
 		log.Println("Github Repo:", update.Repo)
 
@@ -105,19 +87,12 @@ var RootCmd = &cobra.Command{
 			"warning_panel_host":  warningPanelHost,
 			"warning_run_as_user": warningRunAsUser,
 			"configuration_mode":  startupConfigurationMode(cmd),
+			"device_profile":      "presence-only-v1",
+			"heartbeat_seconds":   60,
+			"resource_monitoring": false,
 		}); err != nil {
 			return fmt.Errorf("failed to capture startup configuration: %w", err)
 		}
-		diskList, err := monitoring.DiskList()
-		if err != nil {
-			log.Println("Failed to get disk list:", err)
-		}
-		log.Println("Monitoring Mountpoints:", diskList)
-		interfaceList, err := monitoring.InterfaceList()
-		if err != nil {
-			log.Println("Failed to get interface list:", err)
-		}
-		log.Println("Monitoring Interfaces:", interfaceList)
 
 		// 忽略不安全的证书
 		if flags.IgnoreUnsafeCert {
@@ -129,9 +104,7 @@ var RootCmd = &cobra.Command{
 				shutdown.shutdown(42)
 			})
 		}
-		go server.DoUploadBasicInfoWorks()
 		for {
-			server.UpdateBasicInfo()
 			server.EstablishWebSocketConnection(func() {
 				shutdown.shutdown(42)
 			})

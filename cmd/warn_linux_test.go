@@ -15,6 +15,9 @@ func TestMOTDWarningIsAppendedAndRestored(t *testing.T) {
 	if err := os.WriteFile(path, []byte(original), 0640); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
 
 	cleanup, err := installMOTDWarning(path,
 		newSecurityWarning("https://user:secret@panel.example.com:8443/path?token=secret", "root"))

@@ -27,7 +27,7 @@ import (
 var ErrRestartRequired = errors.New("update installed; restart required")
 
 var (
-	CurrentVersion string = "2.0.0"
+	CurrentVersion string = "2.0.1-harebot.1"
 	Repo           string = "emaniperez7/komari-agent"
 )
 

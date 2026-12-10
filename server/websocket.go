@@ -8,14 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/emaniperez7/komari-agent/dnsresolver"
-	"github.com/emaniperez7/komari-agent/monitoring"
 	v2 "github.com/emaniperez7/komari-agent/protocol/v2"
 	"github.com/emaniperez7/komari-agent/terminal"
 	"github.com/emaniperez7/komari-agent/utils"
@@ -36,6 +34,9 @@ const (
 	v2SeenEventLimit = 4096
 )
 
+const deviceHeartbeatInterval = 60 * time.Second
+const deviceReadTimeout = 180 * time.Second
+
 func EstablishWebSocketConnection(onRestartRequired func()) {
 	var conn *ws.SafeConn
 	defer func() {
@@ -43,90 +44,42 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 			conn.Close()
 		}
 	}()
-	var err error
-	interval := math.Max(1, flags.Interval)
-
-	// Connection recovery must not wait for the (possibly much longer) report
-	// interval. Poll the connection frequently and gate reports separately.
-	dataTicker := time.NewTicker(time.Second)
-	defer dataTicker.Stop()
-	reportInterval := time.Duration(interval * float64(time.Second))
-	nextReportAt := time.Now()
-
-	heartbeatTicker := time.NewTicker(30 * time.Second)
-	defer heartbeatTicker.Stop()
-
-	var readDone <-chan struct{}
-
+	retry := 0
+	for conn == nil {
+		var err error
+		conn, err = connectWebSocket(buildWebSocketEndpoint())
+		if err == nil {
+			break
+		}
+		retry++
+		log.Printf("Device connection unavailable; reconnect attempt %d", retry)
+		if retry > flags.MaxRetries {
+			conn, err = runPostFallback(buildWebSocketEndpoint(), 0, onRestartRequired)
+			if err != nil {
+				return
+			}
+		} else {
+			time.Sleep(fleetReconnectDelay(retry))
+		}
+	}
+	// Static metadata is a small notification on the existing socket; no second
+	// TLS/HTTP connection is required and no system resource collectors run.
+	if err := conn.WriteMessage(websocket.TextMessage, v2.BuildBasicInfoPayload(deviceBasicInfo())); err != nil {
+		return
+	}
+	done := make(chan struct{})
+	go handleWebSocketMessages(conn, done, onRestartRequired)
+	heartbeat := time.NewTimer(fleetReportDelay(deviceHeartbeatInterval))
+	defer heartbeat.Stop()
 	for {
 		select {
-		case <-dataTicker.C:
-			if conn == nil {
-				log.Println("Attempting to connect to WebSocket...")
-				retry := 0
-				for retry <= flags.MaxRetries {
-					if retry > 0 {
-						log.Println("Retrying websocket connection, attempt:", retry)
-					}
-					websocketEndpoint := buildWebSocketEndpoint()
-					conn, err = connectWebSocket(websocketEndpoint)
-					if err == nil {
-						log.Println("WebSocket connected using v2 protocol")
-						done := make(chan struct{})
-						readDone = done
-						go handleWebSocketMessages(conn, done, onRestartRequired)
-						break
-					} else {
-						log.Println("Failed to connect to WebSocket:", err)
-					}
-					retry++
-					time.Sleep(fleetReconnectDelay(retry))
-				}
-
-				if retry > flags.MaxRetries {
-					log.Println("Max retries reached.")
-					conn, err = runPostFallback(buildWebSocketEndpoint(), interval, onRestartRequired)
-					if err != nil {
-						log.Println("POST fallback stopped:", err)
-						return
-					}
-					log.Println("WebSocket recovered from POST fallback")
-					done := make(chan struct{})
-					readDone = done
-					go handleWebSocketMessages(conn, done, onRestartRequired)
-				}
+		case <-done:
+			return
+		case <-heartbeat.C:
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
 			}
-			if conn == nil || time.Now().Before(nextReportAt) {
-				continue
-			}
-			nextReportAt = time.Now().Add(fleetReportDelay(reportInterval))
-
-			data := v2.BuildReportPayload(monitoring.GenerateReport())
-			err = conn.WriteMessage(websocket.TextMessage, data)
-			if err != nil {
-				log.Println("Failed to send WebSocket message:", err)
-				conn.Close()
-				conn = nil // Mark connection as dead
-				readDone = nil
-				continue
-			}
-		case <-heartbeatTicker.C:
-			if conn != nil {
-				err := conn.WriteMessage(websocket.PingMessage, nil)
-				if err != nil {
-					log.Println("Failed to send heartbeat:", err)
-					conn.Close()
-					conn = nil // Mark connection as dead
-					readDone = nil
-				}
-			}
-		case <-readDone:
-			log.Println("WebSocket disconnected")
-			if conn != nil {
-				conn.Close()
-				conn = nil
-			}
-			readDone = nil
+			heartbeat.Reset(fleetReportDelay(deviceHeartbeatInterval))
 		}
 	}
 }
@@ -142,35 +95,33 @@ func buildWebSocketEndpoint() string {
 	return websocketEndpoint
 }
 
-func runPostFallback(websocketEndpoint string, interval float64, onRestartRequired func()) (*ws.SafeConn, error) {
-	log.Println("Entering v2 POST fallback mode")
+func runPostFallback(websocketEndpoint string, _ float64, onRestartRequired func()) (*ws.SafeConn, error) {
+	// The long pull already proves liveness and delivers commands. Do not send a
+	// parallel metrics/heartbeat POST stream while WebSocket is unavailable.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go runV2PullLoop(ctx, onRestartRequired)
-
-	reportTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
-	defer reportTicker.Stop()
-	reconnectTicker := time.NewTicker(time.Duration(flags.ReconnectInterval) * time.Second)
-	defer reconnectTicker.Stop()
-
+	pullDone := make(chan struct{})
+	go func() {
+		defer close(pullDone)
+		runV2PullLoop(ctx, onRestartRequired)
+	}()
+	defer func() {
+		cancel()
+		<-pullDone
+	}()
+	attempt := 0
+	timer := time.NewTimer(fleetReconnectDelay(attempt))
+	defer timer.Stop()
 	for {
 		select {
-		case <-reportTicker.C:
-			reportID := fmt.Sprintf("report-%d", time.Now().UnixNano())
-			ackIDs := snapshotV2AckEventIDs()
-			resp, err := postV2Request(v2.BuildReportRequest(reportID, monitoring.GenerateReport(), ackIDs))
-			if err != nil {
-				log.Println("Failed to POST v2 report:", err)
-				continue
-			}
-			clearV2AckEventIDs(ackIDs)
-			processV2ResponseEvents(resp, onRestartRequired)
-		case <-reconnectTicker.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
 			conn, err := connectWebSocket(websocketEndpoint)
 			if err == nil {
 				return conn, nil
 			}
-			log.Println("POST fallback WebSocket recovery failed:", err)
+			attempt++
+			timer.Reset(fleetReconnectDelay(attempt))
 		}
 	}
 }
@@ -185,7 +136,7 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 		pullID := fmt.Sprintf("pull-%d", time.Now().UnixNano())
 		ackIDs := snapshotV2AckEventIDs()
 		payload := v2.NewRequest(pullID, v2.MethodAgentPull, map[string]interface{}{
-			"capabilities":  []string{"exec", "ping", "message", "event", "terminal", "file", "startup_config", "switch_version"},
+			"capabilities":  []string{"exec", "terminal", "file", "startup_config", "switch_version"},
 			"ack_event_ids": ackIDs,
 		})
 		resp, err := postV2RequestContext(ctx, payload)
@@ -342,12 +293,15 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 		return nil, err
 	}
 
+	conn.SetReadDeadline(time.Now().Add(deviceReadTimeout))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(deviceReadTimeout)) })
 	return ws.NewSafeConn(conn), nil
 }
 
 func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}, onRestartRequired func()) {
 	defer close(done)
 	for {
+		conn.SetReadDeadline(time.Now().Add(deviceReadTimeout))
 		_, message_raw, err := conn.ReadMessage()
 		if err != nil {
 			log.Println("WebSocket read error:", err)
@@ -384,17 +338,8 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			log.Printf("bad v2 exec params: %v", err)
 		}
 	case v2.MethodAgentPing:
-		var p struct {
-			TaskID uint   `json:"ping_task_id"`
-			Type   string `json:"ping_type"`
-			Target string `json:"ping_target"`
-		}
-		if err := v2.BindParams(params, &p); err == nil {
-			go NewPingTask(conn, p.TaskID, p.Type, p.Target)
-			return true
-		} else {
-			log.Printf("bad v2 ping params: %v", err)
-		}
+		// Resource/network monitoring is disabled for this management profile.
+		return true
 	case v2.MethodAgentTerminal:
 		var p struct {
 			RequestID string `json:"request_id"`
@@ -545,7 +490,7 @@ func newWSDialer() *websocket.Dialer {
 		HandshakeTimeout:  15 * time.Second,
 		NetDialContext:    dnsresolver.GetDialContextWithPreference(15*time.Second, flags.PreferIPVersion),
 		Proxy:             http.ProxyFromEnvironment,
-		EnableCompression: !flags.DisableCompression,
+		EnableCompression: false,
 	}
 	if flags.IgnoreUnsafeCert {
 		d.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}

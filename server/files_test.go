@@ -48,6 +48,9 @@ func TestCreateFileReplacesContentsAndPreservesMode(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old content"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := createFile(path); err != nil {
 		t.Fatalf("createFile: %v", err)
 	}
